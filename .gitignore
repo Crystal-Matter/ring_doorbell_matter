@@ -1,9 +1,12 @@
-/docs/
-/lib/
 /bin/
+/lib/
+/data/
+/docs/
 /.shards/
 *.dwarf
-
-# Credentials / runtime state
-/data/*.token
-/data/*.json
+/config.yaml
+/config.yml
+/.env
+/.env.*
+/matter-data/*
+!/matter-data/.keep

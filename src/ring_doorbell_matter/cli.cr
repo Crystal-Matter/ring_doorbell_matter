@@ -1,121 +1,105 @@
-module RingDoorbellMatter::CLI
-  Log = ::Log.for("ring_doorbell_matter.cli")
+module RingDoorbellMatter
+  module CLI
+    DEFAULT_CONFIG  = "config.yaml"
+    DEFAULT_STORAGE = "data/ring-doorbell-matter.yml"
 
-  DEFAULT_TOKEN_FILE   = "data/ring.token"
-  DEFAULT_STORAGE_FILE = RingDoorbellMatter::Matter::STORAGE_FILE_DEFAULT
+    private NETWORK_RETRY_INTERVAL = 1.second
 
-  DOORBELL_FETCH_RETRY = 15.seconds
+    HELP = <<-TEXT
+      Usage: ring-doorbell-matter [login | --version]
 
-  private struct Config
-    property token_file : String
-    property storage_file : String
-    property motion_hold_seconds : Int32
-    property battery_poll_seconds : Int32
-    property? motion_triggers : Bool
-    property log_level : String
+      login   Asks for your Ring email, password and verification code, saves
+              the login and prints a login token for the bridge's settings
 
-    def initialize
-      @token_file = ENV["RING_TOKEN_FILE"]? || DEFAULT_TOKEN_FILE
-      @storage_file = ENV["MATTER_STORAGE_FILE"]? || DEFAULT_STORAGE_FILE
-      @motion_hold_seconds = ENV["MOTION_HOLD"]?.try(&.to_i?) || 30
-      @battery_poll_seconds = ENV["BATTERY_POLL"]?.try(&.to_i?) || 3600
-      @motion_triggers = {"1", "true", "yes"}.includes?(ENV["MOTION_TRIGGERS"]?.try(&.downcase))
-      @log_level = ENV["LOG_LEVEL"]? || "info"
-    end
-  end
+      RING_CONFIG_FILE      Bridge configuration (default: #{DEFAULT_CONFIG})
+      RING_TOKEN_FILE       The Ring login (default: ring.token beside the Matter state)
+      MATTER_STORAGE_FILE   Persistent Matter state (default: #{DEFAULT_STORAGE})
+      MATTER_PORT           Matter UDP port (default: #{Matter::Device::DEFAULT_PORT})
+      LOG_LEVEL             Minimum log level (default: info)
+      TEXT
 
-  def self.run : Nil
-    config = Config.new
-
-    OptionParser.parse do |opts|
-      opts.banner = "Usage: ring_doorbell_matter [options]"
-      opts.on("--token-file=PATH", "Ring token/state file (default #{config.token_file})") { |value| config.token_file = value }
-      opts.on("--storage=PATH", "Matter persistence storage path (default #{config.storage_file})") { |value| config.storage_file = value }
-      opts.on("--motion-hold=SECONDS", "How long a press holds the motion sensor (default #{config.motion_hold_seconds})") do |value|
-        parsed = value.to_i?
-        raise OptionParser::InvalidOption.new("--motion-hold must be a positive integer") unless parsed && parsed > 0
-        config.motion_hold_seconds = parsed
+    def self.run(args : Array(String) = ARGV) : Int32
+      if args == ["--help"] || args == ["-h"]
+        puts HELP
+        return 0
       end
-      opts.on("--battery-poll=SECONDS", "Battery refresh interval (default #{config.battery_poll_seconds})") do |value|
-        parsed = value.to_i?
-        raise OptionParser::InvalidOption.new("--battery-poll must be a positive integer") unless parsed && parsed > 0
-        config.battery_poll_seconds = parsed
+      if args == ["--version"]
+        puts VERSION
+        return 0
       end
-      opts.on("--motion-triggers", "Ring motion events (camera models) also trigger the sensor") { config.motion_triggers = true }
-      opts.on("--log-level=LEVEL", "Log level: debug|info|warn|error (default #{config.log_level})") { |value| config.log_level = value.downcase }
-      opts.on("-h", "--help", "Show help") do
-        puts opts
-        exit 0
+      return Login.run(token_file) if args == ["login"]
+      raise ArgumentError.new("Use --help for configuration") unless args.empty?
+
+      serve
+    rescue error : ArgumentError | IO::Error | Matter::Error | RingDoorbell::Error
+      STDERR.puts "ring-doorbell-matter: #{error.message}"
+      1
+    end
+
+    private def self.serve : Int32
+      level = ::Log::Severity.parse(ENV["LOG_LEVEL"]? || "info")
+      ::Log.setup("*", level)
+      config = Config.parse(File.read(ENV["RING_CONFIG_FILE"]? || DEFAULT_CONFIG))
+      storage_path = storage_file
+      token_path = token_file
+      port = matter_port(ENV["MATTER_PORT"]?)
+      Log.info { "ring-doorbell-matter #{VERSION}" }
+
+      stopping = Channel(Nil).new
+      Process.on_terminate { stopping.close }
+      return 0 unless ip_addresses = wait_for_network(stopping)
+
+      Dir.mkdir_p(File.dirname(storage_path), mode: 0o700)
+      storage = Matter::Storage::YamlFile.new(storage_path)
+      if (token = config.login_token) && Login.seed(token, token_path)
+        Log.info { "Using the Ring login from the settings" }
       end
+      connector = -> { Controller.new(token_path).as(Controller::Control) }
+      bridge = Bridge.new(config, storage, connector, port: port, ip_addresses: ip_addresses)
+
+      bridge.start
+      return 1 unless bridge.running?
+
+      spawn do
+        stopping.receive?
+        bridge.shutdown!
+      end
+      bridge.await_shutdown
+      0
+    ensure
+      storage.try { |backend| backend.close if backend.open? }
     end
 
-    configure_logging(config.log_level)
-    Log.info do
-      "starting service token_file=#{config.token_file} storage=#{config.storage_file} " \
-      "motion_hold=#{config.motion_hold_seconds}s battery_poll=#{config.battery_poll_seconds}s " \
-      "motion_triggers=#{config.motion_triggers?}"
+    private def self.storage_file : String
+      ENV["MATTER_STORAGE_FILE"]? || DEFAULT_STORAGE
     end
 
-    controller = RingDoorbellMatter::Controller.new(token_file: config.token_file)
-
-    unless controller.authenticated?
-      STDERR.puts "Ring token file #{config.token_file} has no login."
-      STDERR.puts "Authenticate once with the ring_doorbell init example:"
-      STDERR.puts "  crystal run lib/ring_doorbell/examples/init.cr -- #{config.token_file}"
-      exit 2
+    private def self.token_file : String
+      ENV["RING_TOKEN_FILE"]? || File.join(File.dirname(storage_file), "ring.token")
     end
 
-    doorbells = fetch_doorbells(controller)
-    if doorbells.empty?
-      STDERR.puts "No doorbells found on this Ring account — nothing to bridge."
-      exit 2
-    end
-    doorbells.each_with_index do |bell, index|
-      Log.info { "endpoint #{index + 1}: #{bell.name} (ring id #{bell.id}, battery #{bell.battery.inspect}%)" }
-    end
-
-    device = RingDoorbellMatter::Matter.new(
-      controller,
-      doorbells,
-      storage_file: config.storage_file,
-      hold_time: config.motion_hold_seconds.seconds,
-      battery_poll: config.battery_poll_seconds.seconds,
-      motion_triggers: config.motion_triggers?,
-      port: 0
-    )
-
-    Process.on_terminate do
-      device.shutdown!
+    private def self.wait_for_network(stopping : Channel(Nil)) : Array(Socket::IPAddress)?
+      addresses = Matter::Network.local_ip_addresses_by_interface.values.flatten
+      if addresses.empty?
+        Log.warn { "Waiting for a usable LAN address before starting Matter" }
+        while addresses.empty?
+          select
+          when stopping.receive?
+            return
+          when timeout(NETWORK_RETRY_INTERVAL)
+            addresses = Matter::Network.local_ip_addresses_by_interface.values.flatten
+          end
+        end
+      end
+      Matter::Network.select_local_ip_addresses(addresses)
     end
 
-    device.start
-    device.await_shutdown
-  end
+    private def self.matter_port(value : String?) : Int32
+      return Matter::Device::DEFAULT_PORT unless value
 
-  # The doorbell list shapes the Matter endpoints, so it must be available
-  # before the device starts — retry until the Ring cloud answers.
-  private def self.fetch_doorbells(controller : Controller) : Array(Controller::DoorbellInfo)
-    loop do
-      return controller.doorbells
-    rescue ex : RingDoorbell::AuthError
-      STDERR.puts "Ring authentication failed: #{ex.message}"
-      exit 2
-    rescue ex : RingDoorbell::Error
-      Log.warn { "could not fetch doorbells (#{ex.message}); retrying in #{DOORBELL_FETCH_RETRY.total_seconds.to_i}s" }
-      sleep DOORBELL_FETCH_RETRY
+      port = value.to_i?
+      raise ArgumentError.new("MATTER_PORT must be an integer between 0 and 65535") unless port && (0..65_535).includes?(port)
+      port
     end
-  end
-
-  private def self.configure_logging(log_level : String) : Nil
-    severity = case log_level
-               when "debug" then ::Log::Severity::Debug
-               when "warn"  then ::Log::Severity::Warn
-               when "error" then ::Log::Severity::Error
-               else
-                 ::Log::Severity::Info
-               end
-
-    backend = ::Log::IOBackend.new
-    ::Log.setup(severity, backend)
   end
 end

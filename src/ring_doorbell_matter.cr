@@ -1,17 +1,22 @@
-# A Matter bridge exposing Ring doorbells as occupancy (motion) sensors with
-# battery level reporting. A doorbell press triggers the motion sensor for a
-# configurable hold time (default 30s).
-module RingDoorbellMatter
-  VERSION = "0.1.0"
-end
-
+require "log"
+require "yaml"
+require "json"
+require "base64"
+require "digest/sha256"
 require "matter"
 require "ring_doorbell"
-require "goban"
-require "option_parser"
-require "log"
-require "file_utils"
 
+module RingDoorbellMatter
+  Log = ::Log.for("ring_doorbell")
+
+  VERSION = {{ `shards version "#{__DIR__}"`.chomp.stringify }}
+
+  # Matter's SoftwareVersion: 1.4.2 is 1_004_002, so every release increases it
+  SOFTWARE_VERSION = VERSION.split('.').first(3).map(&.to_u32).reduce(0_u32) { |total, part| total * 1000 + part }
+end
+
+require "./ring_doorbell_matter/config"
+require "./ring_doorbell_matter/login"
 require "./ring_doorbell_matter/controller"
-require "./ring_doorbell_matter/matter"
-require "./ring_doorbell_matter/cli"
+require "./ring_doorbell_matter/account"
+require "./ring_doorbell_matter/bridge"

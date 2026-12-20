@@ -1,76 +1,45 @@
-# ring_doorbell_matter — implementation progress
+# ring-doorbell-matter: matter-manager bridge (0.2.0)
 
-Plan: `/home/steve/.claude/plans/sleepy-juggling-spring.md`
+Decisions (confirmed 2026-12-20):
+- Ring login reaches the bridge both ways: a `login` command that writes
+  `matter-data/ring.token` when run on the server, and an optional secret
+  `refresh_token` setting that seeds that file.
+- Each doorbell is two bridged devices: a Matter Doorbell, and the motion
+  sensor with battery that home apps show today.
 
-## Tasks
+## Plan
 
-- [x] 1. crystal-matter: add notifying `PowerSourceCluster#update_bat_percent_remaining`
-      (+3 specs) — pushed as Crystal-Matter/matter@3a4b41d
-- [x] 2. Bridge: controller.cr (Control interface over RingDoorbell::Client),
-      matter.cr (occupancy+power source endpoints, ding→30s motion w/ extend,
-      battery poll loop), cli.cr (env config, doorbell fetch retry)
-- [x] 3. Specs: FakeRingControl, 8 examples green (motion trigger/clear/extend,
-      multi-doorbell endpoints, nil/unknown id routing, motion_triggers flag,
-      battery seed + sync thresholds, hold_time attribute)
-- [x] 4. Dockerfile / docker-compose.yml / .gitignore / README
-- [x] 5. LIVE: commission with chip-tool, real doorbell press → occupancy
-      subscribe shows 1 then 0 after ~30s; battery read = 2× Ring %
-- [x] 6. Commit + push to github.com/stakach/ring_doorbell_matter
+- [x] Packaging: matter-bridge.yml, config.example.yaml, config.schema.json,
+      compose, static multi-arch Dockerfile, CI, publish script
+- [x] `config.cr`: refresh_token (secret, optional), motion_hold,
+      battery_poll, motion_triggers
+- [x] `login.cr`: login token (refresh token + hardware ID), seeding the
+      token file from settings once per token, the interactive `login` command
+- [x] `controller.cr`: Control interface over RingDoorbell::Client
+- [x] `account.cr`: worker that discovers doorbells, listens for presses and
+      reads batteries, off the protocol lock
+- [x] `bridge.cr`: aggregator, a Doorbell and a sensor per Ring device, bound
+      by Ring ID so they survive renames and other doorbells coming and going
+- [x] `cli.cr`: env contract, `--help`, `--version`, `login`
+- [x] Specs: config, login, bridge and worker against a stand-in for Ring
+- [x] README
+- [x] Checks: format, ameba, specs, build, local run, image build
 
-## Review (live verification, 2026-06-05)
+## Review (2026-12-20)
 
-- crystal-matter@3a4b41d (new battery updater) pushed; bridge locks it.
-- 8 bridge specs green; format + ameba clean.
-- Live, commissioned as chip-tool node 12 (manual code 3497-011-2332,
-  discriminator 3843): Occupancy read 0; BatPercentRemaining 124 (= 62%×2);
-  BatChargeLevel 0 (Ok). Push listener started only after commissioning.
-- Real button press: `ding at Front Entrance — motion for 30s` → chip-tool
-  Occupancy read 1 → `motion cleared` exactly 30s later → Occupancy 0.
-- Bonus: a live mtalk connection reset occurred mid-test; the listener
-  reconnected in 1.5s and the subsequent ding was still delivered.
-
-NOTE: the manual pairing code matches samsung_tv_matter's because manual
-codes only encode the 4 MSBs of the discriminator (3842 vs 3843 share them)
-plus the same test PIN — only one of the two may be in commissioning mode at
-a time when pairing by code.
-
-## Fix: battery not displayed in controllers (2026-06-05)
-
-User report: sensor works but no battery shown. Root cause (found via
-matter.js DeviceInformation.js): controllers decide a node is battery
-powered from a wildcard read of PowerSource FeatureMap + Status —
-`features.battery && status == Active`. crystal-matter's
-PowerSourceCluster (and OccupancySensingCluster) fell through to the
-Cluster::Base default for global attribute 0xFFFC, reporting FeatureMap = 0
-→ no BAT bit → controllers never showed a battery, even though
-BatPercentRemaining was readable directly (why the chip-tool attribute read
-in the first live test didn't catch it).
-
-Fixed upstream in crystal-matter@0fcf5e3 (encode_feature_map_global
-overrides + specs; 931 cluster specs green). Bridge re-locked and proven
-compliant with chip-tool against the live bridge:
-- `powersource read feature-map 12 1` → 2 (BAT)  — also via wildcard 0xFFFF
-- `powersource read status 12 1` → 1 (Active)
-- `powersource read bat-percent-remaining 12 1` → 124
-- `powersource read attribute-list 12 1` → 13 entries incl. all battery attrs
-- `occupancysensing read feature-map 12 1` → 2 (PIR)
-
-Lesson: chip-tool reads of specific attributes don't prove what controllers
-infer from FeatureMap/AttributeList — test the global attributes too.
-
-## Design notes
-
-- Endpoints 1..N = doorbells sorted by Ring id (stable while the device set
-  is unchanged; adding/removing doorbells renumbers → re-pair).
-- Each endpoint: OccupancySensing (PIR, hold_time attr) + PowerSource
-  (Battery feature: bat_percent_remaining 0-200 half-percent, charge level
-  Ok>20 / Warning≤20 / Critical≤10, UserReplaceable, bat_present) +
-  Identify + FixedLabel(name).
-- Ding (and intercom buzz — the library maps both to on_ding) → occupancy
-  true; re-press extends via an Atomic generation counter; clear after
-  MOTION_HOLD (default 30s).
-- Ring motion pushes only trigger when MOTION_TRIGGERS=true (the user's
-  audio-only Intercom never sends them).
-- No callback suppression needed — sensors take no inbound writes.
-- Push listener deferred until commissioned (fabric_table empty check),
-  battery polled hourly (Ring rate limits; battery moves slowly).
+- Each Ring device is two bridged devices under an aggregator: a Matter 1.6
+  Doorbell (momentary switch, press then release on each ding) and an
+  occupancy sensor named "<name> Motion". A battery doorbell's sensor is also
+  a Power Source.
+- Doorbells are discovered from the account and follow it at run time. They
+  are bound by Ring ID (kept as the serial number), and endpoint numbers are
+  never reused. An empty list from Ring removes nothing.
+- The bridge starts and prints its pairing code without a login, and picks
+  one up within 15 seconds. Ring is asked only from the worker fiber, never
+  under the protocol lock.
+- The occupancy HoldTime attribute is no longer exposed: controllers could
+  write it, and the hold is a bridge setting.
+- Checked: 33 specs, format, ameba, build, local run (pairing code stable
+  across restarts, no-login warning, Ring rejecting a dummy token), amd64
+  image build and run.
+- Not checked: a real Ring login, a real press, pairing with a home app.

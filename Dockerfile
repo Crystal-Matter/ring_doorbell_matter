@@ -1,103 +1,53 @@
-FROM 84codes/crystal:latest-alpine AS build
+FROM --platform=$BUILDPLATFORM 84codes/crystal:latest-alpine AS compile
 WORKDIR /app
 
-# Create a non-privileged user, defaults are appuser:10001
-ARG IMAGE_UID="10001"
-ENV UID=$IMAGE_UID
-ENV USER=appuser
+RUN apk add --no-cache \
+    ca-certificates git gmp-dev openssl-dev pcre2-dev yaml-dev zlib-dev
 
-# See https://stackoverflow.com/a/55757473/12429735
-RUN adduser \
-    --disabled-password \
-    --gecos "" \
-    --home "/nonexistent" \
-    --shell "/sbin/nologin" \
-    --no-create-home \
-    --uid "${UID}" \
-    "${USER}"
+COPY shard.yml shard.lock ./
+RUN shards install --production --frozen --skip-postinstall --skip-executables
 
-RUN apk add \
-  --update \
-  --no-cache \
-    gcc \
-    make \
-    autoconf \
-    automake \
-    libtool \
-    patch \
-    ca-certificates \
-    yaml-dev \
-    yaml-static \
-    git \
-    bash \
-    iputils \
-    libelf \
-    gmp-dev \
-    gmp \
-    gmp-static \
-    libxml2-dev \
-    musl-dev \
-    pcre-dev \
-    zlib-dev \
-    zlib-static \
-    libunwind-dev \
-    libunwind-static \
-    libevent-dev \
-    libevent-static \
-    libssh2-static \
-    lz4-dev \
-    lz4-static \
-    tzdata \
-    build-base \
-    curl
+COPY src/ src/
 
-RUN update-ca-certificates
+# Compile on the builder's native architecture and link on the target.
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+        amd64) target=x86_64-alpine-linux-musl ;; \
+        arm64) target=aarch64-alpine-linux-musl ;; \
+        *) printf 'Unsupported build architecture %s\n' "$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && mkdir -p bin \
+    && crystal build src/ring-doorbell-matter.cr \
+        --target "$target" --cross-compile --release --static --no-debug --threads=2 \
+        -o /app/bin/ring-doorbell-matter > /app/bin/link.sh
 
-# Install shards for caching
-COPY shard.yml shard.yml
-COPY shard.lock shard.lock
-RUN shards install --production --ignore-crystal-version --skip-postinstall --skip-executables
+FROM 84codes/crystal:latest-alpine AS link
+WORKDIR /app
 
-# Add src
-COPY ./src /app/src
+RUN apk add --no-cache \
+    ca-certificates gmp-dev gmp-static openssl-dev openssl-libs-static \
+    pcre2-dev pcre2-static tzdata \
+    yaml-dev yaml-static zlib-dev zlib-static
 
-RUN shards build --production --release --error-trace --static
-SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
+COPY --from=compile /app/bin/ /app/bin/
+RUN /bin/sh /app/bin/link.sh \
+    && /app/bin/ring-doorbell-matter --help > /dev/null \
+    && addgroup -g 10001 matter \
+    && adduser -D -H -u 10001 -G matter -s /sbin/nologin matter \
+    && install -d -m 0700 -o matter -g matter /app/data
 
-# Create data directory with proper permissions (Matter storage + Ring token)
-RUN mkdir -p /app/data && chmod 1777 /app/data
-
-# Build a minimal docker image
 FROM scratch
-WORKDIR /
-ENV PATH=$PATH:/
+WORKDIR /app
 
-# Copy the user information over
-COPY --from=build etc/passwd /etc/passwd
-COPY --from=build /etc/group /etc/group
+COPY --from=link /etc/passwd /etc/group /etc/
+COPY --from=link /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=link /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=link --chown=10001:10001 /app/data /data
+COPY --from=link /app/bin/ring-doorbell-matter /ring-doorbell-matter
 
-# These are required for communicating with external services
-COPY --from=build /etc/hosts /etc/hosts
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    MATTER_STORAGE_FILE=/data/ring-doorbell-matter.yml
 
-# These provide certificate chain validation where communicating with external services over TLS
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-
-# This is required for Timezone support
-COPY --from=build /usr/share/zoneinfo/ /usr/share/zoneinfo/
-
-# This is your application
-COPY --from=build /app/bin /
-COPY --from=build /app/data /data
-
-# chmod for setting permissions on /data
-COPY --from=build /bin /bin
-COPY --from=build /lib/ld-musl-* /lib/
-RUN chmod -R a+rwX /data
-# hadolint ignore=SC2114,DL3059
-RUN rm -rf /bin /lib
-
-# Use an unprivileged user.
-USER appuser:appuser
-
-CMD ["/ring_doorbell_matter"]
+USER 10001:10001
+EXPOSE 5540/udp
+ENTRYPOINT ["/ring-doorbell-matter"]

@@ -1,21 +1,30 @@
 services:
   ring-doorbell-matter:
-    build: .
-    # image: stakach/ring-doorbell-matter:latest
-    container_name: ring-doorbell-matter
-    network_mode: host # required for mDNS + Matter UDP
+    container_name: ring-doorbell
+    image: stakach/ring-doorbell-matter:latest
+    # build: .
+    network_mode: host
     restart: unless-stopped
+    user: "${MATTER_UID:-1000}:${MATTER_GID:-1000}"
     environment:
-      RING_TOKEN_FILE: /data/ring.token
-      MATTER_STORAGE_FILE: /data/ring_doorbell_matter_storage.json
-      MOTION_HOLD: "30"
-      BATTERY_POLL: "3600"
-      MOTION_TRIGGERS: "false"
-      LOG_LEVEL: info
-    volumes:
-      - ./data:/data
+      MATTER_PORT: "${MATTER_PORT:-5540}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    # at most 5 MB of output, servers often run from SD cards
     logging:
-      driver: json-file
+      driver: local
       options:
-        max-size: "10mb"
-        max-file: "1"
+        max-size: "2500k"
+        max-file: "2"
+    volumes:
+      - type: bind
+        source: ./config.yaml
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      # Matter state and the Ring login
+      - type: bind
+        source: ./matter-data
+        target: /data
+        bind:
+          create_host_path: false

@@ -1,0 +1,3 @@
+motion_hold: 30
+battery_poll: 3600
+motion_triggers: false

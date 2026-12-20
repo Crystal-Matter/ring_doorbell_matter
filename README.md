@@ -1,87 +1,125 @@
-# ring_doorbell_matter
+# ring-doorbell-matter
 
-A **Matter bridge** for Ring doorbells. It wraps the
-[`ring_doorbell`](https://github.com/stakach/ring_doorbell) client library and
-exposes each doorbell on the account to any Matter controller (HomeKit,
-chip-tool, ...) as an **occupancy (motion) sensor with battery level**.
+A Matter bridge for Ring doorbells, built to run under
+[matter-manager](https://github.com/Crystal-Matter/matter-manager). It uses
+[`ring_doorbell`](https://github.com/stakach/ring_doorbell), which hears about a press from Ring
+within a second or two, the way the Ring app does. Ring has no local API, so the bridge needs a
+Ring login and an internet connection.
 
-A doorbell press triggers the motion sensor for **30 seconds** (configurable);
-pressing again extends the window. Ring delivers presses via real-time push
-(FCM), so the sensor reacts within a second or two of the button press.
+## What a home app sees
 
-## Endpoints
+Every doorbell on the Ring account is two devices on the bridge. Doorbells are found by
+themselves, and follow the account: one that's added, renamed or removed in Ring is added,
+renamed or removed on the bridge the next time it's read.
 
-One endpoint per doorbell (sorted by Ring device id — endpoint numbers stay
-stable while the set of doorbells is unchanged; adding/removing a doorbell
-renumbers them, so re-pair after changing hardware).
+**A doorbell**, with the doorbell's Ring name. This is how Matter 1.6 describes one: a button that
+reports each press. Home apps don't show Matter doorbells yet. It's there for when they do.
 
-| Cluster | Behaviour |
-|---------|-----------|
-| **Occupancy Sensing** (PIR) | Occupied for `MOTION_HOLD` seconds after a doorbell press (intercom buzzes count). Re-pressing extends. Changes are pushed to subscribed controllers. |
-| **Power Source** (Battery) | `BatPercentRemaining` (Matter half-percent units, i.e. 2× the Ring %) + charge level (Ok / Warning ≤20% / Critical ≤10%), refreshed every `BATTERY_POLL` seconds. |
-| **Fixed Label** | The doorbell's Ring name. |
+**A motion sensor**, with "Motion" added to the name, for home apps today. A press triggers it for
+30 seconds, and pressing again starts the time over, so an automation on "motion detected" runs
+when somebody rings. An intercom's buzz counts as a press. For a battery doorbell the sensor also
+reports the battery level, and whether it's low (20% and under) or critical (10% and under).
 
-Ring *motion* events (camera models) do **not** trigger the sensor unless
-`MOTION_TRIGGERS=true`.
+A doorbell that Ring says is offline shows as not responding. Motion seen by a doorbell's camera
+doesn't trigger the sensor unless `motion_triggers` is on.
 
-## Running
+## Install with matter-manager
 
-```bash
-shards install
-crystal run src/main.cr
-# or: shards build && ./bin/ring_doorbell_matter
-```
+1. In matter-manager, add a bridge from `Crystal-Matter/ring_doorbell_matter` and start it.
+2. Log in to Ring, one of two ways. Both ask for your Ring email, password and the verification
+   code Ring sends you.
 
-Configuration (env vars, or the matching `--flags`):
+   On the server, in the bridge's directory (`bridges/ring-doorbell-matter` in the manager's
+   home). This saves the login where the bridge keeps it, and the bridge finds it within 15
+   seconds:
 
-| Variable | Default | Purpose |
-|----------|---------|---------|
-| `RING_TOKEN_FILE` | `data/ring.token` | Ring auth/state file (see Pairing below) |
-| `MATTER_STORAGE_FILE` | `data/ring_doorbell_matter_storage.json` | Matter fabric persistence |
-| `MOTION_HOLD` | `30` | Seconds the sensor stays occupied after a press |
-| `BATTERY_POLL` | `3600` | Battery refresh interval (seconds) |
-| `MOTION_TRIGGERS` | `false` | Ring motion events also trigger the sensor |
-| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+   ```shell
+   docker compose run --rm ring-doorbell-matter login
+   ```
 
-### Pairing — two steps
+   Or on any computer with Docker. This prints a login token, which you paste into **Ring login
+   token** in the bridge's settings:
 
-1. **Ring:** authenticate once (email + password + 2FA) with the client
-   library's init example, which writes the token file:
-   `crystal run lib/ring_doorbell/examples/init.cr -- data/ring.token`
-   (or copy an existing working `ring.token` into `data/`).
-2. **Matter:** on start (uncommissioned) the bridge prints a QR code and a
-   manual pairing code. Scan it with your controller, or:
-   `chip-tool pairing code 1 <manual-code>`
+   ```shell
+   docker run --rm -it stakach/ring-doorbell-matter login
+   ```
 
-The Ring cloud is only contacted for the initial doorbell discovery; the push
-listener starts once the bridge has been commissioned.
+3. Add the bridge to your home. The doorbells appear once the login works.
 
-### Docker
+Ring replaces the login as it's used. The one in use is kept in `matter-data/ring.token`, and
+the token in the settings is only read when it changes, so it can stay there after it has been
+used. The login is as good as your password: keep `matter-data` private. matter-manager's
+backups include it.
 
-Make sure the data folder permissions are correct and the token file is in
-place first:
+When Ring rejects the login, the bridge logs it, shows the doorbells as not responding and tries
+again every 10 minutes. Log in again either way, then restart the bridge to skip the wait.
 
-```bash
-sudo chown -R 10001:10001 ./data/
+## Configuration
+
+`config.yaml`, see [`config.example.yaml`](config.example.yaml) and
+[`config.schema.json`](config.schema.json). Every setting is optional:
+
+| Key | Default | |
+|-----|---------|---|
+| `refresh_token` | | The login token the `login` command printed. Not needed when the login was made on the server. |
+| `motion_hold` | `30` | Seconds the motion sensor stays triggered after a press, 1 to 3600. |
+| `battery_poll` | `3600` | Seconds between reads of the doorbells and their batteries, 60 to 86400. Ring limits how often it can be asked. |
+| `motion_triggers` | `false` | Motion at a doorbell triggers its sensor too. |
+
+The environment sets where things are kept:
+
+| Variable | Default | |
+|----------|---------|---|
+| `RING_CONFIG_FILE` | `config.yaml` | The configuration |
+| `MATTER_STORAGE_FILE` | `data/ring-doorbell-matter.yml` | The bridge's Matter state |
+| `RING_TOKEN_FILE` | `ring.token` beside the Matter state | The Ring login |
+| `MATTER_PORT` | `5540` | The Matter UDP port |
+| `LOG_LEVEL` | `info` | |
+
+## Running without matter-manager
+
+```shell
+cp config.example.yaml config.yaml
+docker compose run --rm ring-doorbell-matter login
 docker compose up -d
+docker compose logs | grep "pairing code"
 ```
 
-Uses `network_mode: host` (required for mDNS/Matter UDP) and persists the
-Matter fabrics + Ring token in `./data`.
+`network_mode: host` is required for Matter. The container runs as `MATTER_UID:MATTER_GID`,
+1000:1000 unless set, which has to be able to write `./matter-data`.
+
+Or from source, with Crystal 1.22 or later:
+
+```shell
+shards build ring-doorbell-matter
+bin/ring-doorbell-matter login
+bin/ring-doorbell-matter
+```
+
+## Upgrading from 0.1
+
+0.1 was a single Matter device with one endpoint for each doorbell. 0.2 is a bridge with a
+different layout, so:
+
+1. Remove the old device from your home app.
+2. Copy the old `data/ring.token` to `matter-data/ring.token` to keep the login.
+3. `MOTION_HOLD`, `BATTERY_POLL` and `MOTION_TRIGGERS` are now `motion_hold`, `battery_poll` and
+   `motion_triggers` in `config.yaml`.
+4. Start the bridge and add it to your home with its new pairing code. The old Matter storage
+   file isn't used.
 
 ## Development
 
-- `crystal spec` — sensor wiring is tested against a fake Ring control (no
-  account needed).
-- `crystal tool format` / `./bin/ameba` — format and lint.
+```shell
+shards install
+crystal spec
+crystal tool format
+shards build ameba && bin/ameba
+```
 
-## Contributing
-
-1. Fork it (<https://github.com/stakach/ring_doorbell_matter/fork>)
-2. Create your feature branch (`git checkout -b my-new-feature`)
-3. Commit your changes (`git commit -am 'Add some feature'`)
-4. Push to the branch (`git push origin my-new-feature`)
-5. Create a new Pull Request
+The specs run against a stand-in for Ring, no account is needed.
+`scripts/publish-image.sh` builds and pushes `stakach/ring-doorbell-matter:latest` for amd64 and
+arm64.
 
 ## Contributors
 
